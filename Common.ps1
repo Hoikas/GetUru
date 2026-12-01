@@ -84,6 +84,41 @@ function Install-Program($cmd, $forcedl, $name, $url, $filename, $hash, $cmdpath
     }
 }
 
+function New-JunctionSafe($link, $source) {
+    Write-Host -ForegroundColor Cyan "Checking junction $link..."
+
+    $item = Get-Item -Path $link -Force -ErrorAction SilentlyContinue
+    if ($item) {
+        if ($item.LinkType -eq "Junction") {
+            # Re-create the link in case it's stale.
+            $item.Delete()
+            New-Item -ItemType Junction -Path $link -Target $source | Out-Null
+            return
+        }
+
+        # Real directory left over from an older install, move it aside.
+        $backup = "$link.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        Write-Host -ForegroundColor Yellow "... $link is not a junction, moving to $backup"
+        Move-Item -Path $link -Destination $backup
+
+        # Point out files the user added that the asset repo doesn't have.
+        $backupPath = Resolve-Path $backup
+        $extras = Get-ChildItem -Path $backup -Recurse -File -Force | Where-Object {
+            $rel = $_.FullName.Substring($backupPath.Path.Length)
+            !(Test-Path -LiteralPath (Join-Path $source $rel))
+        }
+        if ($extras) {
+            Write-Host -ForegroundColor Yellow "... $($extras.Count) file(s) in $backup are not part of the game assets:"
+            $extras | ForEach-Object { Write-Host -ForegroundColor Yellow "      $($_.FullName.Substring($backupPath.Path.Length + 1))" }
+            Write-Host -ForegroundColor Yellow "... copy any you still need into $link"
+        } else {
+            Write-Host -ForegroundColor Green "... $backup has the same content as $link, removing $backup"
+            Remove-Item -Path $backup -Force -Recurse
+        }
+    }
+
+    New-Item -ItemType Junction -Path $link -Target $source | Out-Null
+}
 
 function New-Shortcut($Path, $Target, $Arguments) {
     $shell = New-Object -ComObject WScript.Shell
@@ -94,9 +129,3 @@ function New-Shortcut($Path, $Target, $Arguments) {
     $shortcut.Save()
 }
 
-function Move-DirSafe($Path, $Destination) {
-    if (!(Test-Path -PathType Container -Path $Destination)) {
-        New-Item -ItemType Directory -Path $Destination | Out-Null
-    }
-    Move-Item -Path $Path -Destination $Destination -Force
-}

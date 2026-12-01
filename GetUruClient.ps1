@@ -89,15 +89,6 @@ if (!(Test-Path -Path $DownloadDir -PathType Container)) {
     New-Item -ItemType Directory -Path $DownloadDir | Out-Null
 }
 
-# The goal here is to *install* Uru. While we will be using git to facilitate acquiring
-# files, we don't actually care about maintaining a copy of the repos themselves. So,
-# if they already exist, nuke them. An potential improvement would be to let the
-# empty sparse checkout remain behind and check for updates as needed.
-if (Test-Path -Path $AssetsDir -PathType Container) {
-    Write-Host -ForegroundColor Yellow "Deleting stale game assets directory $AssetsDir"
-    Remove-Item -Force -Recurse -Path $AssetsDir | Out-Null
-}
-
 # Check for git. If we don't have git installed, then we need to download it.
 $GitExe = Install-Program "git" $ForceMinGit "Git" $GitDownloadURL $GitDownloadFilename $GitHash $GitPath
 $GitLfsExe = Install-Program "git-lfs" $ForceLocalLFS "Git-LFS" $GitLfsDownloadURL $GitLfsDownloadFilename $GitLfsHash $GitLfsPath
@@ -128,9 +119,22 @@ Write-Host -ForegroundColor Cyan "Copying game client..."
 Copy-Item -Path "$ClientUnzipPath/client/*" -Destination $ClientDir -Recurse -Force
 Write-Host -ForegroundColor Green "... game client copied to $ClientDir"
 
+# Remove any assets directory that doesn't look like a git repo.
+Write-Host -ForegroundColor Cyan "Checking game assets..."
+if (Test-Path -Path $AssetsDir -PathType Container) {
+    if (!(Test-Path -Path "$AssetsDir/.git" -PathType Container)) {
+        Write-Host -ForegroundColor Cyan "Removing stale game assets directory $AssetsDir..."
+        Remove-Item $AssetsDir -Recurse -Force | Out-Null
+    }
+}
+
 # Grab the assets
-Write-Host -ForegroundColor Cyan "Updating game assets..."
-&$GitExe clone "https://github.com/H-uru/moul-assets.git" --no-checkout $AssetsDir --depth 1
+$HaveAssetsRepo = Test-Path -Path $AssetsDir -PathType Container
+if (!$HaveAssetsRepo) {
+    Write-Host -ForegroundColor Cyan "Cloning game assets..."
+    &$GitExe clone "https://github.com/H-uru/moul-assets.git" --no-checkout $AssetsDir --depth 1
+}
+
 try {
     Push-Location $AssetsDir
     $OldPath = $Env:PATH
@@ -138,48 +142,30 @@ try {
     # Ensure that git-lfs (the one we care about) is on the PATH.
     $Env:PATH = "$(Split-Path -Parent -Path $GitLfsExe);$Env:PATH"
 
-    # Before we check out (read: download) all of the assets, compare the HEAD revision with the last
-    # revision that we fetched. Only checkout if the revision is different.
-    $CurrAssetsRev = &$GitExe rev-parse HEAD
-    if (Test-Path -PathType Leaf -Path $AssetsRevFile) {
-        $PrevAssetsRev = Get-Content $AssetsRevFile
+    Write-Host -ForegroundColor Cyan "Pulling game assets..."
+    &$GitExe lfs install --local
+    &$GitExe sparse-checkout set --cone compiled/avi compiled/dat compiled/sfx
+    if ($HaveAssetsRepo) {
+        &$GitExe checkout -- .
+        &$GitExe pull
     } else {
-        $PrevAssetsRev = "(none)"
-    }
-
-    Write-Host -ForegroundColor Yellow "Comparing assets repository revisions..."
-    Write-Host -ForegroundColor Yellow "... Latest revision: $CurrAssetsRev"
-    Write-Host -ForegroundColor Yellow "... Previous revision: $PrevAssetsRev"
-
-    if ($CurrAssetsRev -ne $PrevAssetsRev) {
-        Write-Host -ForegroundColor Cyan "... downloading new game assets revision..."
-        &$GitExe lfs install --local
-        &$GitExe sparse-checkout init
-        &$GitExe sparse-checkout set compiled/avi compiled/dat compiled/sfx
         &$GitExe checkout
-        Write-Host -ForegroundColor Green "... downloaded game assets to $AssetsDir"
-
-        # Move assets from the git repo into the client directory. Again, we don't care about
-        # a repository - we just want to install... Well, we would *like* to move. Unfortunately,
-        # the Move-Item cmdlet chokes on subfolders. So, we move the folders manually.
-        Write-Host -ForegroundColor Cyan "... installing game assets"
-        Move-DirSafe -Path "$AssetsDir/compiled/avi/*" -Destination "$ClientDir/avi"
-        Move-DirSafe -Path "$AssetsDir/compiled/dat/*" -Destination "$ClientDir/dat"
-        Move-DirSafe -Path "$AssetsDir/compiled/sfx/*" -Destination "$ClientDir/sfx"
-
-        # Cache the assets revision so we don't have to keep redownloading.
-        Out-File -FilePath $AssetsRevFile -InputObject $CurrAssetsRev
-    } else {
-        Write-Host -ForegroundColor Green "... game assets already up-to-date!"
     }
+    Write-Host -ForegroundColor Green "... downloaded game assets to $AssetsDir"
+
+    # Keep writing the asset revision file, just in case some future version of the script
+    # cares about this information.
+    $CurrAssetsRev = &$GitExe rev-parse HEAD
+    Out-File -FilePath $AssetsRevFile -InputObject $CurrAssetsRev
+
+    Write-Host -ForegroundColor Cyan "Creating asset junction points..."
+    New-JunctionSafe "$ClientDir/avi" "$AssetsDir/compiled/avi"
+    New-JunctionSafe "$ClientDir/dat" "$AssetsDir/compiled/dat"
+    New-JunctionSafe "$ClientDir/sfx" "$AssetsDir/compiled/sfx"
 } finally {
     $Env:PATH = $OldPath
     Pop-Location
 }
-
-# No need to keep the assets repo around, so clean it up.
-Write-Host -ForegroundColor Cyan "Cleaning up..."
-Remove-Item $AssetsDir -Recurse -Force | Out-Null
 
 Write-Host -ForegroundColor Cyan "Preparing client..."
 if ($Destiny) {
